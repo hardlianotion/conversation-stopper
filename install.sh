@@ -1,8 +1,8 @@
 #!/bin/sh
-# Install conv-stop into $PREFIX/bin (default ~/.local/bin) and register its Claude Code hook.
+# Install conv-stop into $PREFIX/bin (default ~/.local/bin) and register its hooks.
 #
 #   ./install.sh               install, or upgrade in place
-#   ./install.sh --uninstall   remove the hook and the installed file
+#   ./install.sh --uninstall   remove the hooks and the installed file
 #
 # Run from a clone, it installs the conv-stop beside it. Run on its own, e.g.
 #   curl -fsSL https://raw.githubusercontent.com/hardlianotion/conversation-stopper/main/install.sh | sh

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""conv-stop: remember Claude Code conversations you break off, and resume them later.
+"""conv-stop: remember Claude Code and Antigravity conversations you break off, and resume them later.
 
-Records come from a Claude Code SessionEnd hook (`conv-stop record`), stored as a JSON
-map in ~/.conv-stop. See README.md.
+Records come from a Claude Code SessionEnd hook or an Antigravity Stop hook
+(`conv-stop record`), stored as a JSON map in ~/.conv-stop. See README.md.
 """
 
 import fcntl
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,9 +21,15 @@ from pathlib import Path
 STORE = Path(os.environ.get("CONV_STOP_FILE", Path.home() / ".conv-stop"))
 LOCK = STORE.with_name(STORE.name + ".lock")
 SETTINGS = Path(os.environ.get("CONV_STOP_SETTINGS", Path.home() / ".claude" / "settings.json"))
-GUARD = "CONV_STOP_INTERNAL"  # set on the summariser's own claude call, so it is not recorded
+AGY_HOOKS = Path(os.environ.get("CONV_STOP_AGY_HOOKS", Path.home() / ".gemini" / "config" / "hooks.json"))
+GUARD = "CONV_STOP_INTERNAL"  # set on the summariser's own CLI call, so it is not recorded
 SUMMARY_MODEL = os.environ.get("CONV_STOP_MODEL", "haiku")
+AGY_SUMMARY_MODEL = os.environ.get("CONV_STOP_AGY_MODEL", "")
 TAIL_MESSAGES = 12  # how much of the end of the conversation the summary looks at
+RESUME_FLAGS = {
+    "claude": "--resume",
+    "agy": "--conversation",
+}
 
 
 # ---------- store ----------
@@ -29,6 +37,7 @@ TAIL_MESSAGES = 12  # how much of the end of the conversation the summary looks 
 @contextmanager
 def locked_store():
     """Read-modify-write the store under an exclusive lock."""
+    STORE.parent.mkdir(parents=True, exist_ok=True)
     LOCK.touch(exist_ok=True)
     with open(LOCK) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -52,6 +61,20 @@ def find(data, short_id):
     return None, None
 
 
+def conv_cli(conv):
+    """CLI that owns this conversation (defaults to 'claude' for legacy entries)."""
+    return conv.get("cli", "claude")
+
+
+def resume_argv(cli, session_id):
+    return [cli, RESUME_FLAGS[cli], session_id]
+
+
+def resume_command(cli, cwd, session_id):
+    flag = RESUME_FLAGS[cli]
+    return f"cd {shell_quote(cwd)} && {cli} {flag} {shell_quote(session_id)}"
+
+
 # ---------- transcript ----------
 
 def message_text(entry):
@@ -63,8 +86,25 @@ def message_text(entry):
     return ""
 
 
+def extract_agy_user_text(content):
+    """Extract the user's request text from an Antigravity USER_INPUT step."""
+    if not isinstance(content, str):
+        return ""
+    match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    text = content.strip()
+    return "" if text.startswith("<") else text
+
+
 def conversation_tail(transcript_path, n=TAIL_MESSAGES):
-    """Last n user/assistant text messages, oldest first, as (role, text)."""
+    """Last n user/assistant text messages, oldest first, as (role, text).
+
+    Understands both Claude Code (`user`/`assistant`) and Antigravity
+    (`USER_INPUT`/`PLANNER_RESPONSE`) JSONL transcripts.
+    """
+    if not transcript_path:
+        return []
     messages = []
     try:
         with open(transcript_path) as f:
@@ -73,10 +113,19 @@ def conversation_tail(transcript_path, n=TAIL_MESSAGES):
                     entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if entry.get("type") in ("user", "assistant") and not entry.get("isMeta"):
+                etype = entry.get("type")
+                if etype in ("user", "assistant") and not entry.get("isMeta"):
                     text = message_text(entry).strip()
                     if text and not text.startswith("<"):  # skip command/system wrappers
-                        messages.append((entry["type"], text))
+                        messages.append((etype, text))
+                elif etype == "USER_INPUT":
+                    text = extract_agy_user_text(entry.get("content", ""))
+                    if text:
+                        messages.append(("user", text))
+                elif etype == "PLANNER_RESPONSE":
+                    content = entry.get("content")
+                    if isinstance(content, str) and content.strip():
+                        messages.append(("assistant", content.strip()))
     except OSError:
         return []
     return messages[-n:]
@@ -94,77 +143,171 @@ def placeholder_summary(tail):
     return "(no messages)"
 
 
+# ---------- hook parsing & summarisation ----------
+
+def is_agy_payload(hook):
+    return any(k in hook for k in ("conversationId", "transcriptPath", "hookEventName"))
+
+
+def parse_hook_payload(hook, cli_hint=None):
+    """Return (cli, session_id, transcript_path, cwd, last_user_input)."""
+    cli = cli_hint if cli_hint in RESUME_FLAGS else ("agy" if is_agy_payload(hook) else "claude")
+    if cli == "agy":
+        session_id = hook.get("conversationId") or hook.get("session_id")
+        transcript = hook.get("transcriptPath") or hook.get("transcript_path") or ""
+        workspaces = hook.get("workspacePaths") or []
+        cwd = hook.get("cwd") or (workspaces[0] if workspaces else "") or os.getcwd()
+        last_user_input = (hook.get("lastUserInput") or "").strip()
+    else:
+        session_id = hook.get("session_id")
+        transcript = hook.get("transcript_path") or ""
+        cwd = hook.get("cwd") or os.getcwd()
+        last_user_input = ""
+    return cli, session_id, transcript, cwd, last_user_input
+
+
+def has_summariser():
+    return bool(shutil.which("claude") or shutil.which("agy"))
+
+
+def summarise_excerpt(excerpt):
+    """Run a one-off summary call via claude (preferred) or agy (fallback)."""
+    instruction = (
+        "Summarise what the END of this conversation was about in exactly 7 words. "
+        "Reply with the 7 words only, no punctuation at the end, no quotes."
+    )
+    env = {**os.environ, GUARD: "1"}
+    if shutil.which("claude"):
+        cmd = [
+            "claude", "-p", "--model", SUMMARY_MODEL, "--no-session-persistence",
+            "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
+            "--system-prompt", "You write 7-word summaries of conversations. "
+                               "Reply with the summary only.",
+        ]
+        stdin_text = f"{instruction}\n\n{excerpt}"
+    elif shutil.which("agy"):
+        cmd = [
+            "agy", "-p", instruction,
+            "--disable-slash-commands", "--effort", "low", "--print-timeout", "90s",
+        ]
+        if AGY_SUMMARY_MODEL:
+            cmd += ["--model", AGY_SUMMARY_MODEL]
+        stdin_text = excerpt
+    else:
+        return ""
+    try:
+        result = subprocess.run(
+            cmd,
+            input=stdin_text, capture_output=True, text=True, timeout=120,
+            env=env,
+            cwd=tempfile.gettempdir(),  # keep project CLAUDE.md / AGENTS.md out of the call
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    summary = lines[0].strip('"') if lines else ""
+    if result.returncode != 0 or not summary:
+        return ""
+    return first_words(summary, 9)
+
+
+def emit_agy_allow():
+    print(json.dumps({"decision": "allow"}))
+
+
 # ---------- commands ----------
 
-def cmd_record():
-    """SessionEnd hook entry point: JSON on stdin."""
+def cmd_record(cli_hint=None):
+    """Hook entry point (Claude SessionEnd / Antigravity Stop): JSON on stdin."""
     if os.environ.get(GUARD):
+        if cli_hint == "agy":
+            emit_agy_allow()
+        elif cli_hint is None:
+            try:
+                hook = json.load(sys.stdin)
+                if isinstance(hook, dict) and is_agy_payload(hook):
+                    emit_agy_allow()
+            except json.JSONDecodeError:
+                pass
         return
+
     try:
         hook = json.load(sys.stdin)
     except json.JSONDecodeError:
+        if cli_hint == "agy":
+            emit_agy_allow()
         return
-    session_id = hook.get("session_id")
-    transcript = hook.get("transcript_path", "")
-    cwd = hook.get("cwd") or os.getcwd()
-    if not session_id:
+
+    if not isinstance(hook, dict):
+        if cli_hint == "agy":
+            emit_agy_allow()
         return
-    tail = conversation_tail(transcript)
-    if not tail:
-        return  # nothing said: not worth remembering
-    with locked_store() as data:
-        convs = data["conversations"]
-        conv = convs.get(session_id)
-        if conv is None:
-            conv = {"id": data["next_id"]}
-            data["next_id"] += 1
-            convs[session_id] = conv
-        conv.update({
-            "folder": cwd,
-            "command": f"cd {shell_quote(cwd)} && claude --resume {session_id}",
-            "date": datetime.now().isoformat(timespec="seconds"),
-            "summary": placeholder_summary(tail),
-            "transcript": transcript,
-        })
-    # summarise in the background so exiting claude is not held up
-    subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), "_summarise", session_id],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+
+    cli, session_id, transcript, cwd, last_user_input = parse_hook_payload(hook, cli_hint)
+    try:
+        if not session_id:
+            return
+        tail = conversation_tail(transcript)
+        if not tail and last_user_input:
+            tail = [("user", last_user_input)]
+        if not tail:
+            return  # nothing said: not worth remembering
+
+        summariser_available = has_summariser()
+        with locked_store() as data:
+            convs = data["conversations"]
+            conv = convs.get(session_id)
+            is_new = conv is None
+            if is_new:
+                conv = {"id": data["next_id"]}
+                data["next_id"] += 1
+                convs[session_id] = conv
+            update = {
+                "cli": cli,
+                "folder": cwd,
+                "command": resume_command(cli, cwd, session_id),
+                "date": datetime.now().isoformat(timespec="seconds"),
+                "transcript": transcript,
+            }
+            if is_new or cli == "claude" or not conv.get("summary") or not summariser_available:
+                update["summary"] = placeholder_summary(tail)
+            conv.update(update)
+
+        if summariser_available:
+            # summarise in the background so exiting / ending a turn is not held up
+            subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "_summarise", session_id],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    finally:
+        if cli == "agy":
+            emit_agy_allow()
 
 
 def cmd_summarise(session_id):
     data = load_store()
     conv = data["conversations"].get(session_id)
-    if not conv or not shutil.which("claude"):
+    if not conv or not has_summariser():
         return
     tail = conversation_tail(conv.get("transcript", ""))
     if not tail:
         return
     excerpt = "\n\n".join(f"{role.upper()}: {text[:1500]}" for role, text in tail)
-    prompt = (
-        "Summarise what the END of this conversation was about in exactly 7 words. "
-        "Reply with the 7 words only, no punctuation at the end, no quotes.\n\n" + excerpt
-    )
-    try:
-        result = subprocess.run(
-            ["claude", "-p", "--model", SUMMARY_MODEL, "--no-session-persistence",
-             "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
-             "--system-prompt", "You write 7-word summaries of conversations. "
-                                "Reply with the summary only."],
-            input=prompt, capture_output=True, text=True, timeout=120,
-            env={**os.environ, GUARD: "1"},
-            cwd=tempfile.gettempdir(),  # keep project CLAUDE.md files out of the call
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return
-    summary = result.stdout.strip().splitlines()[0].strip().strip('"') if result.stdout.strip() else ""
-    if result.returncode != 0 or not summary:
+    summary = summarise_excerpt(excerpt)
+    if not summary:
         return
     with locked_store() as data:
         if session_id in data["conversations"]:
-            data["conversations"][session_id]["summary"] = first_words(summary, 9)
+            data["conversations"][session_id]["summary"] = summary
+
+
+def format_folder(folder, home):
+    if folder == home:
+        return "~"
+    if folder.startswith(home + os.sep):
+        return "~" + folder[len(home):]
+    return folder
 
 
 def cmd_list(show_all=False):
@@ -179,20 +322,36 @@ def cmd_list(show_all=False):
         print("No conversations recorded yet.")
         return
     home = str(Path.home())
-    rows = [(str(c["id"]), c["date"].replace("T", " ")[:16],
-             c["folder"].replace(home, "~", 1), c["summary"]) for c in convs]
-    widths = [max(len(r[i]) for r in rows + [("ID", "DATE", "FOLDER", "")]) for i in range(3)]
-    print(f"{'ID':<{widths[0]}}  {'DATE':<{widths[1]}}  {'FOLDER':<{widths[2]}}  SUMMARY")
+    rows = [
+        (
+            str(c["id"]),
+            conv_cli(c),
+            c["date"].replace("T", " ")[:16],
+            format_folder(c["folder"], home),
+            c["summary"],
+        )
+        for c in convs
+    ]
+    header = ("ID", "CLI", "DATE", "FOLDER", "SUMMARY")
+    widths = [max(len(r[i]) for r in rows + [header]) for i in range(4)]
+    print(
+        f"{'ID':<{widths[0]}}  {'CLI':<{widths[1]}}  "
+        f"{'DATE':<{widths[2]}}  {'FOLDER':<{widths[3]}}  SUMMARY"
+    )
     for r in rows:
-        print(f"{r[0]:<{widths[0]}}  {r[1]:<{widths[1]}}  {r[2]:<{widths[2]}}  {r[3]}")
+        print(
+            f"{r[0]:<{widths[0]}}  {r[1]:<{widths[1]}}  "
+            f"{r[2]:<{widths[2]}}  {r[3]:<{widths[3]}}  {r[4]}"
+        )
 
 
 def cmd_show(short_id):
     _, conv = find(load_store(), short_id)
     if not conv:
         die(f"no conversation with id {short_id}")
-    for key in ("id", "folder", "date", "summary", "command"):
-        print(f"{key:<8} {conv[key]}")
+    for key in ("id", "cli", "folder", "date", "summary", "command"):
+        val = conv_cli(conv) if key == "cli" else conv[key]
+        print(f"{key:<8} {val}")
 
 
 def cmd_delete(short_id):
@@ -208,55 +367,136 @@ def cmd_load(short_id):
     session_id, conv = find(load_store(), short_id)
     if not conv:
         die(f"no conversation with id {short_id}")
+    cli = conv_cli(conv)
+    if cli not in RESUME_FLAGS:
+        die(f"unknown cli {cli!r} for conversation {short_id}")
     if not os.path.isdir(conv["folder"]):
         die(f"folder no longer exists: {conv['folder']}")
     os.chdir(conv["folder"])
-    print(f"resuming {short_id} in {conv['folder']}: {conv['summary']}", file=sys.stderr)
-    os.execvp("claude", ["claude", "--resume", session_id])
+    print(f"resuming {short_id} ({cli}) in {conv['folder']}: {conv['summary']}", file=sys.stderr)
+    os.execvp(cli, resume_argv(cli, session_id))
 
 
-def cmd_install():
+def detect_install_targets():
+    targets = []
+    if "CONV_STOP_SETTINGS" in os.environ or SETTINGS.parent.exists() or shutil.which("claude"):
+        targets.append("claude")
+    if "CONV_STOP_AGY_HOOKS" in os.environ or AGY_HOOKS.parent.exists() or shutil.which("agy"):
+        targets.append("agy")
+    return targets or ["claude", "agy"]
+
+
+def is_conv_stop_record_cmd(cmd):
+    return "conv-stop" in cmd and (cmd.endswith(" record") or " record " in cmd)
+
+
+def install_claude():
     """Add the SessionEnd hook to ~/.claude/settings.json (idempotent)."""
-    command = f"{shell_quote(os.path.abspath(__file__))} record"
+    command = f"{shell_quote(os.path.abspath(__file__))} record --cli claude"
     settings = json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {}
     groups = settings.setdefault("hooks", {}).setdefault("SessionEnd", [])
     for group in groups:
         for hook in group.get("hooks", []):
-            if "conv-stop" in hook.get("command", "") and hook["command"].endswith(" record"):
+            if is_conv_stop_record_cmd(hook.get("command", "")):
                 hook["command"] = command
-                write_settings(settings)
+                write_json_with_backup(SETTINGS, settings)
                 print(f"updated existing hook in {SETTINGS}")
                 return
     groups.append({"hooks": [{"type": "command", "command": command}]})
-    write_settings(settings)
+    write_json_with_backup(SETTINGS, settings)
     print(f"added SessionEnd hook to {SETTINGS}")
 
 
-def cmd_uninstall():
+def install_agy():
+    """Add the Stop hook to ~/.gemini/config/hooks.json (idempotent)."""
+    command = f"{shell_quote(os.path.abspath(__file__))} record --cli agy"
+    hooks = json.loads(AGY_HOOKS.read_text()) if AGY_HOOKS.exists() else {}
+    entry = hooks.get("conv-stop")
+    existed = isinstance(entry, dict) and "Stop" in entry
+    if not isinstance(entry, dict):
+        entry = {}
+        hooks["conv-stop"] = entry
+    entry["Stop"] = [{"type": "command", "command": command}]
+    write_json_with_backup(AGY_HOOKS, hooks)
+    action = "updated existing Stop hook in" if existed else "added Stop hook to"
+    print(f"{action} {AGY_HOOKS}")
+
+
+def uninstall_claude():
     if not SETTINGS.exists():
         return
     settings = json.loads(SETTINGS.read_text())
-    groups = settings.get("hooks", {}).get("SessionEnd", [])
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict) or "SessionEnd" not in hooks:
+        return
+    groups = hooks["SessionEnd"]
+    changed = False
     for group in groups:
-        group["hooks"] = [h for h in group.get("hooks", []) if "conv-stop" not in h.get("command", "")]
-    settings["hooks"]["SessionEnd"] = [g for g in groups if g.get("hooks")]
-    if not settings["hooks"]["SessionEnd"]:
-        del settings["hooks"]["SessionEnd"]
-    write_settings(settings)
+        orig = group.get("hooks", [])
+        kept = [h for h in orig if "conv-stop" not in h.get("command", "")]
+        if len(kept) != len(orig):
+            changed = True
+        group["hooks"] = kept
+    if not changed:
+        return
+    hooks["SessionEnd"] = [g for g in groups if g.get("hooks")]
+    if not hooks["SessionEnd"]:
+        del hooks["SessionEnd"]
+    write_json_with_backup(SETTINGS, settings)
     print(f"removed conv-stop hook from {SETTINGS}")
+
+
+def uninstall_agy():
+    if not AGY_HOOKS.exists():
+        return
+    hooks = json.loads(AGY_HOOKS.read_text())
+    if "conv-stop" not in hooks:
+        return
+    del hooks["conv-stop"]
+    write_json_with_backup(AGY_HOOKS, hooks)
+    print(f"removed conv-stop hook from {AGY_HOOKS}")
+
+
+def parse_target_args(args, cmd_name):
+    targets = []
+    for arg in args:
+        if arg == "--claude":
+            if "claude" not in targets:
+                targets.append("claude")
+        elif arg == "--agy":
+            if "agy" not in targets:
+                targets.append("agy")
+        else:
+            die(f"unknown option for {cmd_name}: {arg}\n{USAGE}")
+    return targets
+
+
+def cmd_install(args=()):
+    targets = parse_target_args(args, "install") or detect_install_targets()
+    if "claude" in targets:
+        install_claude()
+    if "agy" in targets:
+        install_agy()
+
+
+def cmd_uninstall(args=()):
+    targets = parse_target_args(args, "uninstall") or ["claude", "agy"]
+    if "claude" in targets:
+        uninstall_claude()
+    if "agy" in targets:
+        uninstall_agy()
 
 
 # ---------- helpers ----------
 
-def write_settings(settings):
-    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-    if SETTINGS.exists():
-        shutil.copy(SETTINGS, SETTINGS.with_name(SETTINGS.name + ".bak"))
-    SETTINGS.write_text(json.dumps(settings, indent=2) + "\n")
+def write_json_with_backup(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        shutil.copy(path, path.with_name(path.name + ".bak"))
+    path.write_text(json.dumps(data, indent=2) + "\n")
 
 
 def shell_quote(s):
-    import shlex
     return shlex.quote(s)
 
 
@@ -266,13 +506,13 @@ def die(message):
 
 
 USAGE = """usage:
-  conv-stop list            latest conversation per folder
-  conv-stop list --all      every recorded conversation
-  conv-stop load <id>       resume conversation <id> in its folder
-  conv-stop show <id>       details, including the claude command
-  conv-stop delete <id>     forget conversation <id>   (alias: rm)
-  conv-stop install         add the SessionEnd hook to ~/.claude/settings.json
-  conv-stop uninstall       remove it"""
+  conv-stop list                        latest conversation per folder
+  conv-stop list --all                  every recorded conversation
+  conv-stop load <id>                   resume conversation <id> in its folder
+  conv-stop show <id>                   details, including the resume command
+  conv-stop delete <id>                 forget conversation <id>   (alias: rm)
+  conv-stop install [--claude|--agy]    add hooks to Claude / Antigravity config
+  conv-stop uninstall [--claude|--agy]  remove hooks"""
 
 
 def main(argv):
@@ -292,13 +532,25 @@ def main(argv):
     elif cmd in ("delete", "rm"):
         cmd_delete(args[0])
     elif cmd == "record":
-        cmd_record()
+        cli_hint = None
+        i = 0
+        while i < len(args):
+            if args[i] == "--cli" and i + 1 < len(args):
+                cli_hint = args[i + 1]
+                if cli_hint not in RESUME_FLAGS:
+                    die(f"unknown cli: {cli_hint}")
+                i += 2
+            else:
+                die(f"unknown option for record: {args[i]}\n{USAGE}")
+        cmd_record(cli_hint=cli_hint)
     elif cmd == "_summarise":
+        if len(args) != 1:
+            die("_summarise needs a session id")
         cmd_summarise(args[0])
     elif cmd == "install":
-        cmd_install()
+        cmd_install(args)
     elif cmd == "uninstall":
-        cmd_uninstall()
+        cmd_uninstall(args)
     else:
         die(f"unknown command {cmd}\n{USAGE}")
 
